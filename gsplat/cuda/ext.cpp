@@ -2,6 +2,7 @@
 
 #include "Ops.h"
 #include "Cameras.h"
+#include "LidarOps.h"
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
@@ -101,4 +102,25 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def_readwrite("angle_to_pixeldist_poly", &FThetaCameraDistortionParameters::angle_to_pixeldist_poly)
         .def_readwrite("max_angle", &FThetaCameraDistortionParameters::max_angle)
         .def_readwrite("linear_cde", &FThetaCameraDistortionParameters::linear_cde);
+
+
+    // Lidar
+    m.def("lidar_proj_fwd", &gsplat::lidar_proj_fwd_tensor);
+    m.def("lidar_proj_bwd", &gsplat::lidar_proj_bwd_tensor);
+
+    m.def("fully_fused_lidar_projection_fwd", &gsplat::fully_fused_lidar_projection_fwd_tensor);
+    m.def("fully_fused_lidar_projection_bwd", &gsplat::fully_fused_lidar_projection_bwd_tensor);
+
+    m.def("compute_lidar_velocity_fwd", &gsplat::compute_lidar_velocity_fwd_tensor);
+    m.def("compute_lidar_velocity_bwd", &gsplat::compute_lidar_velocity_bwd_tensor);
+
+    m.def("isect_lidar_tiles", &gsplat::isect_lidar_tiles_tensor);
+    m.def("map_points_to_lidar_tiles", &gsplat::map_points_to_lidar_tiles_tensor);
+    m.def("points_mapping_offset_encode", &gsplat::points_mapping_offset_encode_tensor);
+    m.def("populate_image_from_points", &gsplat::populate_image_from_points_tensor);
+
+    m.def("rasterize_to_points_fwd", &gsplat::rasterize_to_points_fwd_tensor);
+    m.def("rasterize_to_points_bwd", &gsplat::rasterize_to_points_bwd_tensor);
+
+    m.def("rasterize_to_indices_in_range_lidar", &gsplat::rasterize_to_indices_in_range_lidar_tensor);
 }

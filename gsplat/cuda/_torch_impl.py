@@ -820,3 +820,504 @@ def _spherical_harmonics(
     bases = torch.zeros_like(coeffs[..., 0])
     bases[..., :num_bases] = _eval_sh_bases_fast(num_bases, dirs)
     return (bases[..., None] * coeffs).sum(dim=-2)
+
+
+def _depth_compensation_from_cov3d(cov3d: Tensor, eps2d: float) -> Tensor:
+    # cov3d [[a1, a2, a3], [b1, b2, b3], [c1, c2, c3]]
+    # depth_comp is [invcov3d[2,0]/invcov3d[2,2], invcov3d[2,1]/invcov3d[2,2]]
+    # we get invcov3d by dividing adjugate of cov3d by det(cov3d)
+    a1 = cov3d[..., 0, 0] + eps2d
+    a2 = cov3d[..., 0, 1]
+    b1 = cov3d[..., 1, 0]
+    b2 = cov3d[..., 1, 1] + eps2d
+    c1 = cov3d[..., 2, 0]
+    c2 = cov3d[..., 2, 1]
+
+    invD = 1 / (a1 * b2 - a2 * b1)
+
+    return torch.stack([(b1 * c2 - b2 * c1) * invD, (a2 * c1 - a1 * c2) * invD], dim=-1)
+    
+
+def _lidar_proj(
+    means: Tensor,  # [C, N, 3]
+    covars: Tensor,  # [C, N, 3, 3]
+    eps2d: float,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+    """PyTorch implementation of lidar projection for 3D Gaussians.
+
+    Args:
+        means: Gaussian means in camera coordinate system. [C, N, 3].
+        covars: Gaussian covariances in camera coordinate system. [C, N, 3, 3].
+
+    Returns:
+        A tuple:
+
+        - **means2d**: Projected means. [C, N, 2].
+        - **cov2d**: Projected covariances. [C, N, 2, 2].
+        - **r**: Range. [C, N]
+        - **depth_comp**: Depth compensation. [C, N]
+    """
+    C, N, _ = means.shape
+
+    tx, ty, tz = torch.unbind(means, dim=-1)  # [C, N]
+
+    r = torch.linalg.vector_norm(means, dim=-1)  # [C, N]
+    rinv = torch.rsqrt(tx**2 + ty**2 + tz**2)  # [C, N]
+    norm_means = means * rinv[..., None]
+    J = torch.stack(
+        [
+            torch.rad2deg(-ty / (tx**2 + ty**2)),
+            torch.rad2deg(tx / (tx**2 + ty**2)),
+            torch.rad2deg(torch.zeros_like(tx)),
+            torch.rad2deg(-tx * tz * torch.rsqrt(tx**2 + ty**2) / (r**2)),
+            torch.rad2deg(-ty * tz * torch.rsqrt(tx**2 + ty**2) / (r**2)),
+            torch.rad2deg(torch.sqrt(tx**2 + ty**2) / (r**2)),
+            norm_means[..., 0],
+            norm_means[..., 1],
+            norm_means[..., 2],
+        ],
+        dim=-1,
+    ).reshape(C, N, 3, 3)  # [C, N, 3, 3]
+
+    cov3d_spherical = torch.einsum("...ij,...jk,...kl->...il", J, covars, J.transpose(-1, -2))
+    depth_comp = _depth_compensation_from_cov3d(cov3d_spherical, eps2d)
+    cov2d = cov3d_spherical[..., :2, :2]  # [C, N, 2, 2]
+    means2d = torch.rad2deg(torch.stack([torch.atan2(ty, tx), torch.asin(norm_means[..., 2])], dim=-1))  # [C, N, 2]
+    return means2d, cov2d, r, depth_comp  # [C, N, 2], [C, N, 2, 2], [C, N], [C, N, 2]
+
+
+def _compute_lidar_velocity(p_view: Tensor, lin_vel: Tensor, ang_vel: Tensor, velocities: Tensor) -> Tensor:
+    C, N = p_view.shape[:2]
+    tx, ty, tz = torch.unbind(p_view, dim=-1)  # [C, N]
+
+    lin_vel = lin_vel.unsqueeze(1)
+    ang_vel = ang_vel.unsqueeze(1)
+
+    rot_part = torch.cross(ang_vel, p_view, dim=-1)
+    total_vel = lin_vel + rot_part - velocities
+
+    r = torch.linalg.vector_norm(p_view, dim=-1)  # [C, N]
+    rinv = torch.rsqrt(tx**2 + ty**2 + tz**2)  # [C, N]
+    norm_means = p_view * rinv[..., None]
+    J_angles = torch.stack(
+        [
+            torch.rad2deg(-ty / (tx**2 + ty**2)),
+            torch.rad2deg(tx / (tx**2 + ty**2)),
+            torch.rad2deg(torch.zeros_like(tx)),
+            torch.rad2deg(-tx * tz * torch.rsqrt(tx**2 + ty**2) / (r**2)),
+            torch.rad2deg(-ty * tz * torch.rsqrt(tx**2 + ty**2) / (r**2)),
+            torch.rad2deg(torch.sqrt(tx**2 + ty**2) / (r**2)),
+        ],
+        dim=-1,
+    ).reshape(C, N, 2, 3)  # [C, N, 2, 3]
+    J_range = torch.stack(
+        [
+            norm_means[..., 0],
+            norm_means[..., 1],
+            norm_means[..., 2],
+        ],
+        dim=-1,
+    ).reshape(C, N, 1, 3)
+
+    J = torch.cat([J_angles, J_range], dim=-2)
+
+    return (-J @ total_vel.unsqueeze(-1)).squeeze(-1)
+
+
+@torch.no_grad()
+def _isect_lidar_tiles(
+    means2d: Tensor,
+    radii: Tensor,
+    depths: Tensor,
+    elev_boundaries: Tensor,
+    tile_azim_resolution: float,
+    min_azimuth: float,
+    sort: bool = True,
+) -> Tuple[Tensor, Tensor, Tensor]:
+    """Pytorch implementation of `gsplat.cuda._wrapper.isect_tiles()`.
+
+    .. note::
+
+        This is a minimal implementation of the fully fused version, which has more
+        arguments. Not all arguments are supported.
+    """
+    C, N = means2d.shape[:2]
+    device = means2d.device
+
+    # compute tiles_per_gauss
+    n_tiles_azim = math.ceil(360 / tile_azim_resolution)
+    azim = means2d[..., 0] - min_azimuth  # move to 0 to 360
+    azim_lower = azim - radii[..., 0]
+    azim_upper = azim + radii[..., 0]
+    tile_mins_azim = torch.floor(
+        torch.where(
+            azim_lower >= 0,
+            azim_lower / tile_azim_resolution,
+            (azim_lower % 360 - n_tiles_azim * tile_azim_resolution) / tile_azim_resolution,
+        )
+    ).int()
+    tile_maxs_azim = torch.ceil(
+        torch.where(
+            azim_upper <= 360,
+            azim_upper / tile_azim_resolution,
+            n_tiles_azim + (azim_upper % 360) / tile_azim_resolution,
+        )
+    ).int()
+
+    tile_mins_elev = (torch.searchsorted(elev_boundaries, means2d[..., 1] - radii[..., 1], side="right") - 1).clamp_min(
+        0
+    )
+    tile_maxs_elev = torch.searchsorted(elev_boundaries, means2d[..., 1] + radii[..., 1], side="left").clamp_max(
+        len(elev_boundaries) - 1
+    )
+
+    tile_mins = torch.stack([tile_mins_azim, tile_mins_elev], dim=-1)
+    tile_maxs = torch.stack([tile_maxs_azim, tile_maxs_elev], dim=-1)
+
+    tiles_per_gauss = (tile_maxs - tile_mins).prod(dim=-1)  # [C, N]
+    tiles_per_gauss *= radii[..., 0] > 0.0
+
+    n_isects = tiles_per_gauss.sum().item()
+    isect_ids = torch.empty(n_isects, dtype=torch.int64, device=device)
+    flatten_ids = torch.empty(n_isects, dtype=torch.int32, device=device)
+
+    cum_tiles_per_gauss = torch.cumsum(tiles_per_gauss.flatten(), dim=0)
+    n_tiles_azim = math.ceil(360 / tile_azim_resolution)
+    n_tiles_elev = len(elev_boundaries) - 1
+    tile_n_bits = (n_tiles_azim * n_tiles_elev).bit_length()
+
+    def kernel(cam_id, gauss_id):
+        if radii[cam_id, gauss_id, 0] <= 0.0:
+            return
+        index = cam_id * N + gauss_id
+        curr_idx = cum_tiles_per_gauss[index - 1] if index > 0 else 0
+
+        depth_id = struct.unpack("i", struct.pack("f", depths[cam_id, gauss_id]))[0]
+
+        tile_min = tile_mins[cam_id, gauss_id]
+        tile_max = tile_maxs[cam_id, gauss_id]
+        for y in range(tile_min[1], tile_max[1]):  # elevation
+            for x in range(tile_min[0], tile_max[0]):  # azimuth
+                # wrap x to 0 to n_tiles_azim - 1
+                x = x % n_tiles_azim
+                tile_id = y * n_tiles_azim + x
+
+                isect_ids[curr_idx] = (cam_id << 32 << tile_n_bits) | (tile_id << 32) | depth_id
+                flatten_ids[curr_idx] = index  # flattened index
+                curr_idx += 1
+
+    for cam_id in range(C):
+        for gauss_id in range(N):
+            kernel(cam_id, gauss_id)
+
+    if sort:
+        isect_ids, sort_indices = torch.sort(isect_ids)
+        flatten_ids = flatten_ids[sort_indices]
+
+    return tiles_per_gauss.int(), isect_ids, flatten_ids
+
+
+def _fully_fused_lidar_projection(
+    means: Tensor,  # [N, 3]
+    covars: Tensor,  # [N, 3, 3]
+    velocities: Tensor,  # [N, 3]
+    viewmats: Tensor,  # [C, 4, 4]
+    linear_velocity: Tensor,  # [C, 3]
+    angular_velocity: Tensor,  # [C, 3]
+    rolling_shutter_time: Tensor,  # [C]
+    min_elevation: float = -45,
+    max_elevation: float = 45,
+    min_azimuth: float = -180,
+    max_azimuth: float = 180,
+    eps2d: float = 0.01,
+    near_plane: float = 0.01,
+    far_plane: float = 1e10,
+    calc_compensations: bool = False,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor, Optional[Tensor], Tensor, Tensor]:
+    """PyTorch implementation of `gsplat.cuda._wrapper.fully_fused_projection()`
+
+    .. note::
+
+        This is a minimal implementation of fully fused version, which has more
+        arguments. Not all arguments are supported.
+    """
+    means_c, covars_c = _world_to_cam(means, covars, viewmats)
+    if velocities is None:
+        vel_c = torch.zeros((means_c.shape[0], means_c.shape[1], 3), device=means.device, dtype=means.dtype)
+    else:
+        vel_c = torch.einsum("cij,nj->cni", viewmats[:, :3, :3], velocities)  # (C, N, 3)
+    means2d, covars2d, distances, depth_comp = _lidar_proj(means_c, covars_c, eps2d)
+    det_orig = covars2d[..., 0, 0] * covars2d[..., 1, 1] - covars2d[..., 0, 1] * covars2d[..., 1, 0]
+    covars2d = covars2d + torch.eye(2, device=means.device, dtype=means.dtype) * eps2d
+
+    det = covars2d[..., 0, 0] * covars2d[..., 1, 1] - covars2d[..., 0, 1] * covars2d[..., 1, 0]
+    det = det.clamp(min=1e-10)
+
+    if calc_compensations:
+        compensations = torch.sqrt(torch.clamp(det_orig / det, min=0.0))
+    else:
+        compensations = None
+
+    conics = torch.stack(
+        [
+            covars2d[..., 1, 1] / det,
+            -(covars2d[..., 0, 1] + covars2d[..., 1, 0]) / 2.0 / det,
+            covars2d[..., 0, 0] / det,
+        ],
+        dim=-1,
+    )  # [C, N, 3]
+
+    depths = distances  # [C, N]
+
+    # b = (covars2d[..., 0, 0] + covars2d[..., 1, 1]) / 2  # (...,)
+    # v1 = b + torch.sqrt(torch.clamp(b**2 - det, min=1e-6))  # (...,)
+    # radius = 3.0 * torch.sqrt(v1)  # (...,)
+    # v2 = b - torch.sqrt(torch.clamp(b**2 - det, min=0.01))  # (...,)
+    # radius = torch.ceil(3.0 * torch.sqrt(torch.max(v1, v2)))  # (...,)
+    radius = 3 * torch.sqrt(torch.stack([covars2d[..., 0, 0], covars2d[..., 1, 1]], dim=-1))
+
+    pix_vels = _compute_lidar_velocity(means_c, linear_velocity, angular_velocity, vel_c)
+    radius += pix_vels[..., :2].abs() * 0.5 * rolling_shutter_time.unsqueeze(-1).unsqueeze(-1)
+
+    valid_rolling_shutter_time_mask = (rolling_shutter_time > 0).reshape(-1, 1, 1) * torch.ones_like(pix_vels)
+    pix_vels *= valid_rolling_shutter_time_mask
+
+    valid = (det > 0) & (depths > near_plane) & (depths < far_plane)
+    radius[~valid] = 0.0
+
+    outside = (
+        (means2d[..., 1] + radius[..., 1] <= min_elevation)
+        | (means2d[..., 1] - radius[..., 1] >= max_elevation)
+        | (means2d[..., 0] + radius[..., 0] <= min_azimuth)
+        | (means2d[..., 0] - radius[..., 0] >= max_azimuth)
+    )
+    radius[outside] = 0.0
+
+    radii = radius
+    return radii, means2d, depths, conics, compensations, pix_vels, depth_comp
+
+
+def accumulate_lidar(
+    means2d: Tensor,  # [C, N, 2]
+    conics: Tensor,  # [C, N, 3]
+    opacities: Tensor,  # [C, N]
+    lidar_features: Tensor,  # [C, N, channels]
+    pix_vels: Tensor,  # [C, N, 3]
+    depth_compensations: Tensor,  # [C, N, 2]
+    raster_pts: Tensor,  # [C, image_height, image_width, 3] (azimuth, elevation, range)
+    gaussian_ids: Tensor,  # [M]
+    pixel_ids: Tensor,  # [M]
+    camera_ids: Tensor,  # [M]
+    image_width: int,
+    image_height: int,
+    compute_alpha_sum_until_pts: bool,
+    compute_alpha_sum_until_pts_threshold: float,
+) -> Tuple[Tensor, Tensor, Optional[Tensor]]:
+    """Alpha compositing of 2D Gaussians in Pure Pytorch.
+
+    This function performs alpha compositing for Gaussians based on the pair of indices
+    {gaussian_ids, pixel_ids, camera_ids}, which annotates the intersection between all
+    pixels and Gaussians. These intersections can be accquired from
+    `gsplat.rasterize_to_indices_in_range`.
+
+    .. note::
+
+        This function exposes the alpha compositing process into pure Pytorch.
+        So it relies on Pytorch's autograd for the backpropagation. It is much slower
+        than our fully fused rasterization implementation and comsumes much more GPU memory.
+        But it could serve as a playground for new ideas or debugging, as no backward
+        implementation is needed.
+
+    .. warning::
+
+        This function requires the `nerfacc` package to be installed. Please install it
+        using the following command `pip install nerfacc`.
+
+    Args:
+        means2d: Gaussian means in 2D. [C, N, 2]
+        conics: Inverse of the 2D Gaussian covariance, Only upper triangle values. [C, N, 3]
+        opacities: Per-view Gaussian opacities (for example, when antialiasing is
+            enabled, Gaussian in each view would efficiently have different opacity). [C, N]
+        colors: Per-view Gaussian colors. Supports N-D features. [C, N, channels]
+        gaussian_ids: Collection of Gaussian indices to be rasterized. A flattened list of shape [M].
+        pixel_ids: Collection of pixel indices (row-major) to be rasterized. A flattened list of shape [M].
+        camera_ids: Collection of camera indices to be rasterized. A flattened list of shape [M].
+        image_width: Image width.
+        image_height: Image height.
+
+    Returns:
+        A tuple:
+
+        - **renders**: Accumulated colors. [C, image_height, image_width, channels]
+        - **alphas**: Accumulated opacities. [C, image_height, image_width, 1]
+    """
+
+    try:
+        from nerfacc import accumulate_along_rays, render_weight_from_alpha
+    except ImportError:
+        raise ImportError("Please install nerfacc package: pip install nerfacc")
+
+    C, N = means2d.shape[:2]
+    channels = lidar_features.shape[-1]
+
+    pixel_ids_x = pixel_ids % image_width
+    pixel_ids_y = pixel_ids // image_width
+    pixel_coords = raster_pts[camera_ids, pixel_ids_y, pixel_ids_x][..., :2]
+    rolling_shutter_times = raster_pts[camera_ids, pixel_ids_y, pixel_ids_x][..., -1]
+    deltas = (
+        (
+            (
+                means2d[camera_ids, gaussian_ids]
+                + rolling_shutter_times.unsqueeze(-1) * pix_vels[camera_ids, gaussian_ids, ..., :2]
+            )
+            - pixel_coords
+            + 180
+        )
+        % 360
+    ) - 180  # [M, 2]
+    deltas = torch.where(deltas < -180, deltas + 360, deltas)
+    c = conics[camera_ids, gaussian_ids]  # [M, 3]
+    sigmas = (
+        0.5 * (c[:, 0] * deltas[:, 0] ** 2 + c[:, 2] * deltas[:, 1] ** 2) + c[:, 1] * deltas[:, 0] * deltas[:, 1]
+    )  # [M]
+    alphas = torch.clamp_max(opacities[camera_ids, gaussian_ids] * torch.exp(-sigmas), 0.999)
+
+    gs_ranges = (
+        lidar_features[camera_ids, gaussian_ids, -1]
+        + torch.einsum("bi,bi->b", deltas, depth_compensations[camera_ids, gaussian_ids])
+        + pix_vels[camera_ids, gaussian_ids, ..., 2] * rolling_shutter_times
+    )
+    render_features = torch.cat([lidar_features[camera_ids, gaussian_ids, :-1], gs_ranges.unsqueeze(-1)], dim=-1)
+
+    indices = camera_ids * image_height * image_width + pixel_ids
+    total_pixels = C * image_height * image_width
+
+    if compute_alpha_sum_until_pts:
+        pts_ranges = raster_pts[camera_ids, pixel_ids_y, pixel_ids_x][..., 2]
+        gs_before_point = lidar_features[camera_ids, gaussian_ids, -1] < (
+            pts_ranges - compute_alpha_sum_until_pts_threshold
+        )
+
+        alphas_until_points = alphas.clone()
+        alphas_until_points[~gs_before_point] = 0.0
+        alpha_sum_until_pts = accumulate_along_rays(
+            alphas_until_points, None, ray_indices=indices, n_rays=total_pixels
+        ).reshape(C, image_height, image_width, 1)
+
+    weights, trans = render_weight_from_alpha(alphas, ray_indices=indices, n_rays=total_pixels)
+    renders = accumulate_along_rays(
+        weights,
+        render_features,
+        ray_indices=indices,
+        n_rays=total_pixels,
+    ).reshape(C, image_height, image_width, channels)
+    alphas = accumulate_along_rays(weights, None, ray_indices=indices, n_rays=total_pixels).reshape(
+        C, image_height, image_width, 1
+    )
+
+    return renders, alphas, alpha_sum_until_pts if compute_alpha_sum_until_pts else None
+
+
+def _rasterize_to_points(
+    means2d: Tensor,  # [C, N, 2]
+    conics: Tensor,  # [C, N, 3]
+    lidar_features: Tensor,  # [C, N, channels]
+    opacities: Tensor,  # [C, N]
+    pix_vels: Tensor,  # [C, N, 3] or [nnz, 3]
+    depth_compensations: Tensor,  # [C, N, 2]
+    raster_pts: Tensor,  # [C, image_height, image_width, 4], azim,elev,range,time
+    image_width: int,
+    image_height: int,
+    tile_width: int,
+    tile_height: int,
+    isect_offsets: Tensor,  # [C, tile_height, tile_width]
+    flatten_ids: Tensor,  # [n_isects]
+    compute_alpha_sum_until_points: bool,
+    compute_alpha_sum_until_points_threshold: float,
+    batch_per_iter: int = 100,
+):
+    """Pytorch implementation of `gsplat.cuda._wrapper.rasterize_to_points()`.
+
+    This function rasterizes 2D Gaussians to points in a Pytorch-friendly way. It
+    iteratively accumulates the renderings within each batch of Gaussians. The
+    interations are controlled by `batch_per_iter`.
+
+    .. note::
+        This is a minimal implementation of the fully fused version, which has more
+        arguments. Not all arguments are supported.
+
+    .. note::
+
+        This function relies on Pytorch's autograd for the backpropagation. It is much slower
+        than our fully fused rasterization implementation and comsumes much more GPU memory.
+        But it could serve as a playground for new ideas or debugging, as no backward
+        implementation is needed.
+
+    .. warning::
+
+        This function requires the `nerfacc` package to be installed. Please install it
+        using the following command `pip install nerfacc`.
+    """
+    from ._wrapper import rasterize_to_indices_in_range_lidar
+
+    C, N = means2d.shape[:2]
+    n_isects = len(flatten_ids)
+    device = means2d.device
+
+    render_lidar_features = torch.zeros((C, image_height, image_width, lidar_features.shape[-1]), device=device)
+    render_alphas = torch.zeros((C, image_height, image_width, 1), device=device)
+
+    # Split Gaussians into batches and iteratively accumulate the renderings
+    block_size = tile_width * tile_height
+    isect_offsets_fl = torch.cat([isect_offsets.flatten(), torch.tensor([n_isects], device=device)])
+    max_range = (isect_offsets_fl[1:] - isect_offsets_fl[:-1]).max().item()
+    num_batches = (max_range + block_size - 1) // block_size
+    alpha_sum_until_points = torch.zeros_like(render_alphas) if compute_alpha_sum_until_points else None
+    for step in range(0, num_batches, batch_per_iter):
+        transmittances = 1.0 - render_alphas[..., 0]
+
+        # Find the M intersections between pixels and gaussians.
+        # Each intersection corresponds to a tuple (gs_id, pixel_id, camera_id)
+        gs_ids, pixel_ids, camera_ids = rasterize_to_indices_in_range_lidar(
+            step,
+            step + batch_per_iter,
+            transmittances,
+            means2d,
+            conics,
+            opacities,
+            pix_vels,
+            raster_pts,
+            image_width,
+            image_height,
+            tile_width,
+            tile_height,
+            isect_offsets,
+            flatten_ids,
+        )  # [M], [M]
+        if len(gs_ids) == 0:
+            break
+
+        # Accumulate the renderings within this batch of Gaussians.
+        renders_step, accs_step, alpha_sum_until_points_step = accumulate_lidar(
+            means2d,
+            conics,
+            opacities,
+            lidar_features,
+            pix_vels,
+            depth_compensations,
+            raster_pts,
+            gs_ids,
+            pixel_ids,
+            camera_ids,
+            image_width,
+            image_height,
+            compute_alpha_sum_until_pts=compute_alpha_sum_until_points,
+            compute_alpha_sum_until_pts_threshold=compute_alpha_sum_until_points_threshold,
+        )
+        render_lidar_features = render_lidar_features + renders_step * transmittances[..., None]
+        render_alphas = render_alphas + accs_step * transmittances[..., None]
+        if compute_alpha_sum_until_points:
+            assert alpha_sum_until_points_step is not None
+            alpha_sum_until_points += alpha_sum_until_points_step
+
+    return render_lidar_features, render_alphas, alpha_sum_until_points

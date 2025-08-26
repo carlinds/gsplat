@@ -19,6 +19,10 @@ from .cuda._wrapper import (
     rasterize_to_pixels_eval3d,
     spherical_harmonics,
     world_to_cam,
+    map_points_to_lidar_tiles,
+    points_mapping_offset_encode,
+    populate_image_from_points,
+    rasterize_to_indices_in_range_lidar,
 )
 from .exporter import export_splats
 from .optimizers import SelectiveAdam
@@ -27,6 +31,7 @@ from .rendering import (
     rasterization_2dgs,
     rasterization_2dgs_inria_wrapper,
     rasterization_inria_wrapper,
+    lidar_rasterization,
 )
 from .strategy import DefaultStrategy, MCMCStrategy, Strategy
 from .version import __version__
@@ -58,5 +63,10 @@ all = [
     "fully_fused_projection_with_ut",
     "rasterize_to_pixels_eval3d",
     "export_splats",
+    "isect_lidar_tiles",
+    "map_points_to_lidar_tiles",
+    "points_mapping_offset_encode",
+    "populate_image_from_points",
+    "rasterize_to_indices_in_range_lidar",
     "__version__",
 ]
